@@ -6,6 +6,8 @@ is held only in ``evaluate_answer`` after the agent has completed.
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import json
 import logging
 from dataclasses import asdict, is_dataclass
@@ -14,14 +16,33 @@ from time import perf_counter
 from typing import Any
 
 from browser_use import Agent, Browser
-from browser_use.llm import ChatOpenAI
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ThinkingPart, ToolCallPart, ToolReturnPart
+import httpx
+import httpx2
+from pydantic_ai.models.openai_codex import OpenAICodexModel
+from pydantic_ai.providers.openai_codex import OpenAICodexProvider
+from browser_use.llm import compatible_profile
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, ThinkingPart, ToolCallPart, ToolReturnPart
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
-WORKSPACE = PROJECT_DIR / "artifacts" / "run-001"
-PROFILE_DIR = WORKSPACE / "chromium-profile"
-TRACE_PATH = WORKSPACE / "trace.json"
+MODEL_TAG = "qwen3:4b-instruct"
+BASE_URL = "http://127.0.0.1:11434/v1"
+
+
+def new_workspace() -> Path:
+    artifacts = PROJECT_DIR / "artifacts"
+    artifacts.mkdir(exist_ok=True)
+    number = 1
+    while True:
+        workspace = artifacts / f"run-{number:03d}"
+        try:
+            workspace.mkdir()
+            return workspace
+        except FileExistsError:
+            number += 1
+
 
 TASK = """Open https://books.toscrape.com/.
 Go to the Science category.
@@ -53,7 +74,7 @@ def text_content(part: Any) -> str:
     content = getattr(part, "content", "")
     if isinstance(content, str):
         return content
-    return json.dumps(plain(content), ensure_ascii=False)
+    return json.dumps(plain(content), ensure_ascii=False, default=str)
 
 
 def trace_messages(messages: list[Any]) -> list[dict[str, Any]]:
@@ -137,34 +158,69 @@ def print_trace(events: list[dict[str, Any]]) -> None:
                 print(f"{returned['tool_name']}: {returned['content']}")
 
 
-def main() -> None:
-    WORKSPACE.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
-
-    # Browser('chromium') launches an isolated local browser. The explicit profile is
-    # inside this experiment workspace, never the user's existing Chrome profile.
-    browser = Browser("chromium", headless=False, user_data_dir=PROFILE_DIR)
-    llm = ChatOpenAI(
-        "qwen3:4b-instruct",
-        api_key="ollama",
-        base_url="http://127.0.0.1:11434/v1",
+async def main(*, codex: bool = False) -> None:
+    workspace = new_workspace()
+    profile_dir = workspace / "chromium-profile"
+    trace_path = workspace / "trace.json"
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s",
+        handlers=[logging.FileHandler(workspace / "run.log"), logging.StreamHandler()],
+        force=True,
     )
-    agent = Agent(TASK, llm=llm, browser=browser, workspace=WORKSPACE)
 
-    started = perf_counter()
-    try:
-        result = agent.run_sync(max_steps=25, timeout=600)
-    finally:
-        agent.close_sync()
-    wall_latency_s = perf_counter() - started
+    # Capture the actual API input delta, including any image or retry instructions.
+    requests = []
+
+    async def on_request(request: httpx.Request) -> None:
+        # OAuth refreshes can use the same client. Trace only model endpoint inputs.
+        if not request.url.path.endswith(("/chat/completions", "/responses")):
+            return
+        body = json.loads(request.content)
+        if codex:
+            items = body["input"]
+            boundary = max((i for i, item in enumerate(items)
+                            if item.get("type") == "function_call" or item.get("role") == "assistant"), default=-1)
+            entry = {"instructions": body.get("instructions"), "input_since_last_reply": items[boundary + 1:]}
+        else:
+            messages = body["messages"]
+            last_reply = max((i for i, msg in enumerate(messages) if msg["role"] == "assistant"), default=-1)
+            entry = {"input_since_last_reply": messages[last_reply + 1:]}
+        requests.append(entry)
+        request.extensions["trace_started"] = perf_counter()
+
+    async def on_response(response) -> None:
+        if "trace_started" in response.request.extensions:
+            requests[-1].update(status=response.status_code,
+                                time_to_headers_s=perf_counter() - response.request.extensions["trace_started"])
+
+    browser = Browser("chromium", headless=False, user_data_dir=profile_dir)
+    hooks = {"request": [on_request], "response": [on_response]}
+    client_context = (httpx2.AsyncClient(timeout=120, event_hooks=hooks) if codex else
+                      httpx.AsyncClient(timeout=120, trust_env=False, event_hooks=hooks))
+    async with client_context as client:
+        if codex:
+            provider = OpenAICodexProvider(http_client=client)
+            llm = OpenAICodexModel("gpt-5.6-luna", provider=provider)
+            model_info = {"tag": llm.model_name, "provider": provider.name, "base_url": str(provider.base_url)}
+        else:
+            provider = OpenAIProvider(base_url=BASE_URL, api_key="ollama", http_client=client)
+            llm = OpenAIChatModel(MODEL_TAG, provider=provider, profile=compatible_profile())
+            model_info = {"tag": MODEL_TAG, "base_url": BASE_URL}
+        agent = Agent(TASK, llm=llm, browser=browser, workspace=workspace)
+        started = perf_counter()
+        try:
+            result = await agent.run(max_steps=25, timeout=600)
+        finally:
+            await agent.close()
+        wall_latency_s = perf_counter() - started
 
     events = trace_messages(result.messages)
     answer = result.final_result()
     evaluation = evaluate_answer(answer)
     record = {
         "task": TASK,
-        "browser": {"kind": "chromium", "headless": False, "user_data_dir": str(PROFILE_DIR)},
-        "model": {"tag": "qwen3:4b-instruct", "base_url": "http://127.0.0.1:11434/v1"},
+        "browser": {"kind": "chromium", "headless": False, "user_data_dir": str(profile_dir)},
+        "model": model_info,
         "result": {
             "status": result.status,
             "success": result.success,
@@ -177,16 +233,20 @@ def main() -> None:
         },
         "evaluation": evaluation,
         "trajectory": events,
+        "requests": requests,
+        "messages": ModelMessagesTypeAdapter.dump_python(result.messages, mode="json"),
     }
-    TRACE_PATH.write_text(json.dumps(record, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
+    trace_path.write_text(json.dumps(record, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
 
     print_trace(events)
     print("\n=== FINAL ===")
     print(json.dumps(record["result"], ensure_ascii=False, indent=2))
     print("=== EVALUATOR ===")
     print(json.dumps(evaluation, ensure_ascii=False, indent=2))
-    print(f"Trace saved to {TRACE_PATH}")
+    print(f"Trace saved to {trace_path}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--codex", action="store_true", help="Use the day2 ChatGPT subscription model")
+    asyncio.run(main(codex=parser.parse_args().codex))

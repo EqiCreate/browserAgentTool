@@ -9,4 +9,7 @@ Run once with:
 .venv/bin/python browser_agent_baseline.py
 ```
 
-The resulting public Browser Use transcript is saved under `artifacts/run-001/trace.json`.
+Each invocation creates the first unused `artifacts/run-NNN/` directory with its own
+Chromium profile, `trace.json` and `run.log`. The trace includes public Browser Use
+messages and the new model input sent with each local Ollama request.
+Use the project interpreter directly after moving this directory.
